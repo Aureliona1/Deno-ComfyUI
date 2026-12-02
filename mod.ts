@@ -16,6 +16,29 @@ async function streamLogger(reader: ReadableStreamDefaultReader<Uint8Array<Array
 }
 
 /**
+ * Options for a ComfyUI process started by this library.
+ */
+export interface ComfyOptions {
+	/**
+	 * Python executable to run ComfyUI with, e.g. a venv's python or the portable build's
+	 * python_embeded/python.exe. (Default - "python")
+	 */
+	python?: string;
+	/**
+	 * Address for ComfyUI to listen on. Use "127.0.0.1" to keep it off the network. (Default - "0.0.0.0")
+	 */
+	listen?: string;
+	/**
+	 * Extra arguments for main.py, e.g. ["--windows-standalone-build"].
+	 */
+	args?: string[];
+	/**
+	 * Print ComfyUI's output through clog. When false, the output is discarded. (Default - true)
+	 */
+	logOutput?: boolean;
+}
+
+/**
  * An instance of a ComfyUI process. Or the API for an already running ComfyUI server.
  */
 export class Comfy {
@@ -24,40 +47,61 @@ export class Comfy {
 	 * This constructor will signal the server to be initialised if it isn't already, but will not wait for the initialisation to finish.
 	 * @param comfyFolder The relative folder to the ComfyUI install, do not provide the path to main.py, just the folder that it is in. Leave blank to force comfy to run externally.
 	 * @param PORT The port to run the server on, or that a server is currently already running on.
+	 * @param quietInit Whether to silence errors while initialising.
+	 * @param options How to start ComfyUI, if this instance starts it.
 	 */
 	constructor(
 		private readonly comfyFolder?: string,
 		readonly PORT = 8000,
-		quietInit = false
+		quietInit = false,
+		private readonly options: ComfyOptions = {}
 	) {
 		this.init(quietInit);
 	}
 
 	/**
+	 * Whether a ComfyUI process started by this instance is running.
+	 * False for a server running externally, and after the process exits or is closed.
+	 */
+	get running(): boolean {
+		return this._proc !== null;
+	}
+
+	/**
 	 * Close the comfyUI server and read remaining output.
+	 * A later call to any method (or serverReady) starts a new process.
 	 */
 	async close(): Promise<void> {
-		if (this._proc) {
-			this._proc.kill();
-			await Promise.all([this.stderrReader, this.stdoutReader]);
+		const proc = this._proc;
+		if (!proc) return;
+		try {
+			proc.kill();
+		} catch {
+			// Already exited.
 		}
+		await proc.status;
+		await Promise.all([this.stderrReader, this.stdoutReader]);
+		this._proc = null;
 	}
 
 	/**
 	 * Waits until the server is running, or any other server is responding on the ComfyUI port.
 	 * @param pollRate The rate in ms to poll the server.
 	 * @param quiet Whether to silence error logs. (Default - false)
+	 * @param timeoutMs Give up and throw after this many ms. (Default - wait forever)
 	 */
-	async serverReady(pollRate = 500, quiet = false) {
+	async serverReady(pollRate = 500, quiet = false, timeoutMs?: number) {
 		await this.init(quiet);
-		let alive = false;
-		while (!alive) {
+		const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
+		while (true) {
 			try {
 				const res = await fetch(`http://localhost:${this.PORT}`, { method: "HEAD" });
-				alive = res.ok;
+				if (res.ok) return;
 			} catch {
-				await sleep(pollRate);
+				// Not up yet.
 			}
+			if (Date.now() >= deadline) throw new Error(`ComfyUI wasn't ready on port ${this.PORT} within ${timeoutMs}ms`);
+			await sleep(pollRate);
 		}
 	}
 
@@ -118,13 +162,34 @@ export class Comfy {
 			} else return false;
 		} catch {
 			if (this._proc === null && this.comfyFolder) {
-				this._proc = new Deno.Command("python", { args: [path.join(this.comfyFolder, "main.py"), "--listen", "0.0.0.0", "--port", this.PORT.toString()], stdout: "piped", stderr: "piped" }).spawn();
-				this.onProcReady(this._proc);
-			} else {
+				this.spawn(this.comfyFolder);
+			} else if (this._proc === null) {
 				if (!quiet) clog("ComfyUI is not running and you haven't specified an installation path. ComfyUI will not be launched by this process and no methods will resolve until it is launched externally.", "Warning");
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Spawn the ComfyUI process.
+	 */
+	private spawn(comfyFolder: string) {
+		const folder = path.resolve(comfyFolder);
+		const logOutput = this.options.logOutput ?? true;
+		const proc = new Deno.Command(this.options.python ?? "python", {
+			args: [path.join(folder, "main.py"), "--listen", this.options.listen ?? "0.0.0.0", "--port", this.PORT.toString(), ...(this.options.args ?? [])],
+			cwd: folder,
+			stdout: logOutput ? "piped" : "null",
+			stderr: logOutput ? "piped" : "null"
+		}).spawn();
+		this._proc = proc;
+		this.stderrReader = null;
+		this.stdoutReader = null;
+		if (logOutput) this.onProcReady(proc);
+		// Forget the process when it exits on its own (crash, out of memory), so the next call starts a new one.
+		proc.status.then(() => {
+			if (this._proc === proc) this._proc = null;
+		});
 	}
 
 	private stderrReader: Promise<void> | null = null;

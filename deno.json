@@ -21,6 +21,6 @@
     }
   },
   "name": "@aurellis/deno-comfyui",
-  "version": "1.0.7",
+  "version": "1.1.0",
   "license": "MIT"
 }
